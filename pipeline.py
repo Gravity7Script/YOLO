@@ -13,7 +13,7 @@ import cv2
 from ultralytics import YOLO
 from metavision_core.event_io import EventsIterator
 
-HEADLESS = False  # Set to True to remove all UI overhead and gain extra FPS
+HEADLESS = False  # Set to True if you want to skip cv2.imshow completely for maximum speed
 
 
 class EventDataLoader:
@@ -45,14 +45,15 @@ class NumPyRepresentationGenerator:
     def to_voxel_grid(self, events, num_bins=5):
         voxel_grid = np.zeros((num_bins, self.height, self.width), dtype=np.float32)
         if len(events) == 0:
-            return voxel_grid
+            return voxel_grid, 0, 0
 
+        io_start = time.perf_counter()
         t_raw = events['t']
         t_start = t_raw.min()
         t_end   = t_raw.max()
 
         if t_end == t_start:
-            return voxel_grid
+            return voxel_grid, 0, 0
 
         t_relative = (t_raw - t_start).astype(np.float32)
         duration   = float(t_end - t_start)
@@ -85,7 +86,8 @@ class NumPyRepresentationGenerator:
             minlength=voxel_grid.size
         ).astype(np.float32)
 
-        return voxel_grid
+        compute_latency_ms = (time.perf_counter() - io_start) * 1000
+        return voxel_grid, compute_latency_ms, len(events)
 
 
 class YOLOBenchmarkPipeline:
@@ -159,7 +161,6 @@ class YOLOBenchmarkPipeline:
             padded[:, :h, :w] = numpy_representation
             numpy_representation = padded
 
-        # DO NOT call .copy() here — use fast direct pinning to non_blocking
         tensor = torch.from_numpy(numpy_representation).to(self.device, non_blocking=True)
         return tensor.unsqueeze(0)
 
@@ -187,7 +188,6 @@ class YOLOBenchmarkPipeline:
             magnitude = (magnitude / max_val * 255.0)
         annotated_frame = cv2.cvtColor(magnitude.astype(np.uint8), cv2.COLOR_GRAY2BGR)
 
-        # Slice coordinates on GPU first to prevent thread blocking during CPU transfer
         if detections is not None and len(detections) > 0:
             boxes = detections[:, :4].int().cpu().numpy()
             scores = detections[:, 4].cpu().numpy()
@@ -206,24 +206,55 @@ class YOLOBenchmarkPipeline:
         return annotated_frame
 
 
-# Background worker function to keep the voxel data pre-computed and queued
-def event_producer_worker(stream, generator, num_bins, data_queue, stop_event):
+# STAGE 1: Background worker function to read event data streams and generate grids
+def event_producer_worker(stream, generator, num_bins, input_queue, stop_event):
     try:
         for event_slice in stream:
             if stop_event.is_set():
                 break
-            if len(event_slice) == 0:
-                continue
             
-            # Generate the voxel representation on the background CPU thread
-            voxel_grid = generator.to_voxel_grid(event_slice, num_bins=num_bins)
+            io_start = time.perf_counter()
+            # Generate the voxel grid representation on the background CPU thread
+            voxel_grid, numpy_ms, num_events = generator.to_voxel_grid(event_slice, num_bins=num_bins)
+            io_latency_ms = (time.perf_counter() - io_start) * 1000 - numpy_ms
             
-            # Push into queue (block if the queue gets too full to avoid leaking RAM)
-            data_queue.put((voxel_grid, len(event_slice)), block=True, timeout=None)
+            # Send all data + its partial profiling telemetry down the pipe
+            input_queue.put((voxel_grid, num_events, io_latency_ms, numpy_ms), block=True)
     except StopIteration:
         pass
     finally:
-        data_queue.put(None)  # Sentinel to tell main thread we are done
+        input_queue.put(None)  # EOF Sentinel
+
+
+# STAGE 3: Background worker function to write videos and update UI frames
+def visualization_consumer_worker(output_queue, video_path, width, height, stop_event):
+    video_writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*'mp4v'), 30.0, (width, height))
+    
+    if not HEADLESS:
+        window_name = "Event-Stream YOLO Detection (Live)"
+        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(window_name, width, height)
+
+    try:
+        while True:
+            item = output_queue.get(block=True)
+            if item is None:
+                break
+            
+            annotated_frame = item
+            
+            if video_writer.isOpened():
+                video_writer.write(annotated_frame)
+                
+            if not HEADLESS:
+                cv2.imshow(window_name, annotated_frame)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    stop_event.set()
+                    break
+    finally:
+        video_writer.release()
+        if not HEADLESS:
+            cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
@@ -247,79 +278,81 @@ if __name__ == "__main__":
         detector.synchronize_device()
         print("Warm-up complete.\n")
 
-    VIDEO_OUTPUT_PATH = "yolo_event_output.mp4"
-    video_writer = cv2.VideoWriter(VIDEO_OUTPUT_PATH, cv2.VideoWriter_fourcc(*'mp4v'), 30.0, (stream.width, stream.height))
-
-    if not HEADLESS:
-        window_name = "Event-Stream YOLO Detection (Live)"
-        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(window_name, stream.width, stream.height)
-
-    # Setup the Asynchronous Double-Buffer Queue
-    data_queue = queue.Queue(maxsize=32)
+    # Double Thread Infrastructure
+    input_queue = queue.Queue(maxsize=32)
+    output_queue = queue.Queue(maxsize=32)
     stop_event = threading.Event()
     
-    # Start the background CPU worker thread
+    # Fire up Stage 1 (Producer)
     producer_thread = threading.Thread(
         target=event_producer_worker,
-        args=(stream, generator, NUM_TEMPORAL_BINS, data_queue, stop_event),
+        args=(stream, generator, NUM_TEMPORAL_BINS, input_queue, stop_event),
         daemon=True
     )
     producer_thread.start()
 
+    # Fire up Stage 3 (Consumer)
+    consumer_thread = threading.Thread(
+        target=visualization_consumer_worker,
+        args=(output_queue, "yolo_event_output.mp4", stream.width, stream.height, stop_event),
+        daemon=True
+    )
+    consumer_thread.start()
+
     frame_idx = 0
-    pipeline_start_time = time.perf_counter()
 
     try:
-        while True:
-            try:
-                # Get pre-computed data from the background thread instantly
-                queue_start = time.perf_counter()
-                queue_data = data_queue.get(block=True, timeout=5.0)
-                
-                if queue_data is None:  # Check for end of stream sentinel
-                    break
-                    
-                voxel_grid, num_events = queue_data
-
-                # Perform GPU upload and Inference
-                tensor_start = time.perf_counter()
-                input_tensor = detector.prepare_tensor(voxel_grid, pad_h=PAD_HEIGHT, pad_w=PAD_WIDTH)
-                tensor_latency_ms = (time.perf_counter() - tensor_start) * 1000
-
-                inference_start = time.perf_counter()
-                predictions = detector.execute_inference(input_tensor)
-                detector.synchronize_device()
-                inference_latency_ms = (time.perf_counter() - inference_start) * 1000
-
-                # Frame annotations
-                annotated_frame = detector.decode_and_annotate(predictions, voxel_grid)
-
-                if video_writer.isOpened():
-                    video_writer.write(annotated_frame)
-
-                if not HEADLESS:
-                    cv2.imshow(window_name, annotated_frame)
-                    if cv2.waitKey(1) & 0xFF == ord('q'):
-                        stop_event.set()
-                        break
-
-                if frame_idx % 10 == 0:
-                    # Pure Compute loops only track what is happening sequentially on the GPU thread now!
-                    pure_compute = tensor_latency_ms + inference_latency_ms
-                    print(f"[Frame {frame_idx:04d}] Compute FPS: {1000.0/pure_compute:5.1f} | YOLO: {inference_latency_ms:5.2f}ms")
-
-                frame_idx += 1
-            except queue.Empty:
-                print("Stream timed out or ended.")
+        while not stop_event.is_set():
+            # STAGE 2: Main loop operates purely on GPU uploads and Model Calls
+            queue_data = input_queue.get(block=True)
+            if queue_data is None:
                 break
+                
+            voxel_grid, num_events, io_ms, numpy_ms = queue_data
+
+            # Device Transfer Tracking
+            tensor_start = time.perf_counter()
+            input_tensor = detector.prepare_tensor(voxel_grid, pad_h=PAD_HEIGHT, pad_w=PAD_WIDTH)
+            tensor_ms = (time.perf_counter() - tensor_start) * 1000
+
+            # Forward Inference pass tracking
+            inference_start = time.perf_counter()
+            predictions = detector.execute_inference(input_tensor)
+            detector.synchronize_device()
+            yolo_ms = (time.perf_counter() - inference_start) * 1000
+
+            # Decode Bounding Boxes
+            annotated_frame = detector.decode_and_annotate(predictions, voxel_grid)
+
+            # Ship frame out to Stage 3 background queue instantly
+            output_queue.put(annotated_frame)
+
+            # Log clean output with complete diagnostics restored!
+            if frame_idx % 10 == 0:
+                pure_compute = tensor_ms + yolo_ms
+                wall_clock = io_ms + numpy_ms + pure_compute
+                
+                c_fps = 1000.0 / pure_compute if pure_compute > 0 else 0.0
+                s_fps = 1000.0 / wall_clock if wall_clock > 0 else 0.0
+                
+                print(
+                    f"[Frame {frame_idx:04d}] "
+                    f"Events: {num_events:6d} | "
+                    f"I/O: {io_ms:5.2f}ms | "
+                    f"NumPy: {numpy_ms:5.2f}ms | "
+                    f"Transfer: {tensor_ms:5.2f}ms | "
+                    f"YOLO: {yolo_ms:5.2f}ms || "
+                    f"Compute: {c_fps:5.1f} FPS | "
+                    f"System: {s_fps:5.1f} FPS"
+                )
+
+            frame_idx += 1
+            
     except KeyboardInterrupt:
-        print("\nStopped by user.")
-        stop_event.set()
+        print("\nPipeline interrupted by user.")
     finally:
         stop_event.set()
+        output_queue.put(None)  # Signal consumer thread to shut down video cleanly
         producer_thread.join(timeout=1.0)
-        video_writer.release()
-        if not HEADLESS:
-            cv2.destroyAllWindows()
-        print("Pipeline shut down safely.")
+        consumer_thread.join(timeout=1.0)
+        print("Pipeline shut down safely. Video saved to 'yolo_event_output_t.mp4'.")
