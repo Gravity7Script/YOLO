@@ -84,6 +84,8 @@ class YOLOBenchmarkPipeline:
         self._adapt_input_channels(input_channels)
         self.model.to(self.device)
 
+        self.prev_frame_gray = None
+        
     def _adapt_input_channels(self, new_channels):
         for module in self.model.model.modules():
             if isinstance(module, torch.nn.Conv2d) and module.in_channels == 3:
@@ -119,22 +121,20 @@ class YOLOBenchmarkPipeline:
             torch.cuda.synchronize(self.device)
 
     def decode_and_annotate(self, predictions, voxel_grid_cpu):
-        # 1. Take the absolute values so positive & negative events don't cancel out
-        absolute_grid = np.abs(voxel_grid_cpu)
-        
-        # 2. Sum across the temporal bins to see total motion magnitude
-        summary_grid = np.sum(absolute_grid, axis=0)
-        
-        # 3. Robust Normalization: Prevent single noise spikes from changing the scale
-        # Clip extreme outliers at the 99th percentile for steady contrast
-        max_val = np.percentile(summary_grid, 99)
-        if max_val > 0:
-            summary_grid = np.clip(summary_grid, 0, max_val)
-            norm_grid = ((summary_grid / max_val) * 255).astype(np.uint8)
-        else:
-            norm_grid = np.zeros_like(summary_grid, dtype=np.uint8)
+        # 1. Configuration parameters
+        noise_threshold = 1.5 
+        scale_factor = 10.0  
 
-        # 4. Invert the frame to standard gray for comfortable viewing
+        # 2. Sum up absolute motion magnitude across temporal bins
+        summary_grid = np.sum(np.abs(voxel_grid_cpu), axis=0)
+        
+        # 3. NOISE FILTER: Zero-out low activity thermal sensor noise
+        summary_grid[summary_grid < noise_threshold] = 0.0
+
+        # 4. Normalized Grid Generation (No historical blending = NO TRAILS)
+        norm_grid = np.clip((summary_grid / scale_factor) * 255, 0, 255).astype(np.uint8)
+
+        # 5. Convert to BGR format for bounding boxes
         frame = cv2.cvtColor(norm_grid, cv2.COLOR_GRAY2BGR)
 
         # Format output predictions if they are raw tensors from direct graph call
@@ -149,7 +149,7 @@ class YOLOBenchmarkPipeline:
                         conf = float(det[4].cpu().numpy())
                         cls_id = int(det[5].cpu().numpy())
                         
-                        # Draw high-contrast bounding boxes (Bright Cyan)
+                        # Draw bounding boxes (High-visibility Cyan)
                         cv2.rectangle(frame, (xyxy[0], xyxy[1]), (xyxy[2], xyxy[3]), (255, 255, 0), 2)
                         cv2.putText(frame, f"Obj {cls_id} {conf:.2f}", (xyxy[0], xyxy[1] - 10),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 2)
@@ -199,7 +199,7 @@ if __name__ == "__main__":
     print(f"Stride-32 padding: {stream.width}x{stream.height} → {PAD_WIDTH}x{PAD_HEIGHT}")
 
     detector = YOLOBenchmarkPipeline(
-        model_variant='yolov8n.yaml',
+        model_variant='yolov8l.yaml',
         input_channels=NUM_TEMPORAL_BINS,
         device=TARGET_DEVICE
     )
