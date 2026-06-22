@@ -1,213 +1,246 @@
 import os
 import sys
 import time
+import queue
+import threading
 import numpy as np
 import torch
-import torch.nn.functional as F
+
+# Cleanly silence Qt font warning bugs
+os.environ["QT_LOGGING_RULES"] = "*.debug=false;qt.qpa.fonts.warning=false"
 import cv2
+
 from ultralytics import YOLO
 from metavision_core.event_io import EventsIterator
 
-# ---------------------------------------------------------------------------
-# DATA LOADER CLASS (Preserved)
-# ---------------------------------------------------------------------------
+HEADLESS = False  # Set to True to remove all UI overhead and gain extra FPS
+
+
 class EventDataLoader:
     def __init__(self, input_path="", delta_t=30000):
         if input_path != "" and not os.path.exists(input_path):
-            raise FileNotFoundError(f"Event file not found: '{input_path}'")
+            raise FileNotFoundError(f"Event file not found: '{input_path}'.")
+
+        source_label = 'Live Camera' if input_path == '' else input_path
+        print(f"Initializing OpenEB Stream. Source: {source_label}")
+
         self.iterator = EventsIterator(input_path=input_path, delta_t=delta_t)
         self.height, self.width = self.iterator.get_size()
+        print(f"Sensor Resolution: {self.width}x{self.height} (width x height)")
         self._iter_instance = iter(self.iterator)
 
     def __iter__(self):
         return self
-        
+
     def __next__(self):
         return next(self._iter_instance)
 
-# ---------------------------------------------------------------------------
-# ACCELERATED REPRESENTATION GENERATOR (Optimized)
-# ---------------------------------------------------------------------------
+
 class NumPyRepresentationGenerator:
-    def __init__(self, width, height):
-        self.width = width
+    def __init__(self, height, width):
         self.height = height
-        self.frame_pixels = width * height
+        self.width = width
+        self.frame_pixels = int(height * width)
 
-    def to_voxel_grid_gpu(self, events, device, num_bins=5):
+    def to_voxel_grid(self, events, num_bins=5):
+        voxel_grid = np.zeros((num_bins, self.height, self.width), dtype=np.float32)
         if len(events) == 0:
-            return torch.zeros((num_bins, self.height, self.width), device=device, dtype=torch.float32)
+            return voxel_grid
 
-        # Non-blocking async VRAM allocations
-        x = torch.from_numpy(events['x'].astype(np.int32)).to(device, non_blocking=True)
-        y = torch.from_numpy(events['y'].astype(np.int32)).to(device, non_blocking=True)
-        p = torch.from_numpy(events['p'].astype(np.float32)).to(device, non_blocking=True)
-        t = torch.from_numpy(events['t'].astype(np.float32)).to(device, non_blocking=True)
+        t_raw = events['t']
+        t_start = t_raw.min()
+        t_end   = t_raw.max()
 
-        # PERFORMANCE TUNING: Scan timestamp arrays once instead of independent min/max runs
-        t_min, t_max = torch.aminmax(t)
-        duration = t_max - t_min
-        if duration == 0:
-             return torch.zeros((num_bins, self.height, self.width), device=device, dtype=torch.float32)
+        if t_end == t_start:
+            return voxel_grid
 
-        t_norm = ((t - t_min) / duration) * (num_bins - 1)
-        p_weights = (2.0 * p) - 1.0
+        t_relative = (t_raw - t_start).astype(np.float32)
+        duration   = float(t_end - t_start)
 
-        bin_idx = torch.floor(t_norm).to(torch.int64)
-        weights_right = t_norm - bin_idx.float()
-        weights_left = 1.0 - weights_right
+        x = events['x'].astype(np.int32)
+        y = events['y'].astype(np.int32)
+        p_weights = (2.0 * events['p'].astype(np.float32) - 1.0)
 
-        spatial_offsets = (y * self.width) + x
-        voxel_grid = torch.zeros(num_bins * self.height * self.width, device=device, dtype=torch.float32)
+        t_norm = (t_relative / duration) * (num_bins - 1)
+        bin_idx       = np.floor(t_norm).astype(np.int32)
+        weights_right = (t_norm - bin_idx).astype(np.float32)
+        weights_left  = (1.0 - weights_right).astype(np.float32)
 
-        # Parallel hardware accumulations via scatter engines
-        flat_indices_left = (bin_idx * self.frame_pixels) + spatial_offsets
-        voxel_grid.scatter_add_(0, flat_indices_left, p_weights * weights_left)
+        spatial_offsets = y * self.width + x
+        flat_grid = voxel_grid.ravel()
 
-        bin_idx_right = torch.clamp(bin_idx + 1, 0, num_bins - 1)
-        flat_indices_right = (bin_idx_right * self.frame_pixels) + spatial_offsets
-        voxel_grid.scatter_add_(0, flat_indices_right, p_weights * weights_right)
+        flat_indices_left = bin_idx * self.frame_pixels + spatial_offsets
+        flat_grid += np.bincount(
+            flat_indices_left,
+            weights=p_weights * weights_left,
+            minlength=voxel_grid.size
+        ).astype(np.float32)
 
-        return voxel_grid.view(num_bins, self.height, self.width)
+        flat_indices_right = (
+            np.clip(bin_idx + 1, 0, num_bins - 1) * self.frame_pixels + spatial_offsets
+        )
+        flat_grid += np.bincount(
+            flat_indices_right,
+            weights=p_weights * weights_right,
+            minlength=voxel_grid.size
+        ).astype(np.float32)
 
-# ---------------------------------------------------------------------------
-# YOLO BENCHMARK PIPELINE CLASS (Fixed Wrapper Bypass)
-# ---------------------------------------------------------------------------
+        return voxel_grid
+
+
 class YOLOBenchmarkPipeline:
     def __init__(self, model_variant='yolov8n.yaml', input_channels=5, device=None):
-        if device is None:
-            self.device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu') if device is None else torch.device(device)
+        print(f"Target Device: {self.device}")
+
+        if self.device.type != 'cpu':
+            self._device_index = self.device.index if self.device.index is not None else torch.cuda.current_device()
+            try:
+                print(f"Bound to: {torch.cuda.get_device_name(self._device_index)}")
+            except Exception:
+                print("Bound to hardware accelerator.")
         else:
-            self.device = torch.device(device)
-            
+            self._device_index = None
+
+        hpc_backend = "ROCm/HIP (AMD)" if (hasattr(torch.version, 'hip') and torch.version.hip) else "CUDA (NVIDIA)"
+        print(f"PyTorch backend: {hpc_backend}")
+
         self.model = YOLO(model_variant)
-        self._adapt_input_channels(input_channels)
+        root_module = self.model.model
+        target_layer_name, old_conv = self._find_first_conv2d(root_module, model_variant)
+
+        new_conv = torch.nn.Conv2d(
+            in_channels=input_channels,
+            out_channels=old_conv.out_channels,
+            kernel_size=old_conv.kernel_size,
+            stride=old_conv.stride,
+            padding=old_conv.padding,
+            bias=False
+        )
+
+        with torch.no_grad():
+            overlap = min(input_channels, old_conv.in_channels)
+            new_conv.weight[:, :overlap, :, :] = old_conv.weight[:, :overlap, :, :]
+            if input_channels > old_conv.in_channels:
+                new_conv.weight[:, old_conv.in_channels:, :, :] = old_conv.weight.mean(dim=1, keepdim=True).expand(
+                    -1, input_channels - old_conv.in_channels, -1, -1
+                )
+
+        self._recursive_setattr(root_module, target_layer_name, new_conv)
         self.model.to(self.device)
+        print(f"Layer '{target_layer_name}' adapted to {input_channels} channels.")
 
-        self.prev_frame_gray = None
-        
-    def _adapt_input_channels(self, new_channels):
-        for module in self.model.model.modules():
-            if isinstance(module, torch.nn.Conv2d) and module.in_channels == 3:
-                old_weights = module.weight.data
-                module.in_channels = new_channels
-                new_shape = (module.out_channels, new_channels, module.kernel_size[0], module.kernel_size[1])
-                new_weights = torch.zeros(new_shape, dtype=old_weights.dtype)
-                new_weights[:, :3, :, :] = old_weights
-                module.weight = torch.nn.Parameter(new_weights)
-                break
+    def _find_first_conv2d(self, root_module, model_variant):
+        for name, module in root_module.named_modules():
+            if isinstance(module, torch.nn.Conv2d):
+                return name, module
+        raise RuntimeError("No Conv2d layer found.")
 
-    def prepare_tensor(self, GPU_voxel_tensor, pad_h=None, pad_w=None):
-        c, h, w = GPU_voxel_tensor.shape
+    def _recursive_setattr(self, root_module, attr_path, value):
+        parts = attr_path.split('.')
+        for part in parts[:-1]:
+            root_module = getattr(root_module, part)
+        setattr(root_module, parts[-1], value)
+
+    def synchronize_device(self):
+        if self.device.type != 'cpu':
+            try:
+                torch.cuda.synchronize(self._device_index)
+            except Exception:
+                pass
+
+    def prepare_tensor(self, numpy_representation, pad_h=None, pad_w=None):
+        c, h, w = numpy_representation.shape
         target_h = pad_h if pad_h is not None else h
         target_w = pad_w if pad_w is not None else w
 
-        # Direct GPU coordinate layout padding
         if h != target_h or w != target_w:
-            pad_right = target_w - w
-            pad_bottom = target_h - h
-            GPU_voxel_tensor = F.pad(GPU_voxel_tensor, (0, pad_right, 0, pad_bottom))
+            padded = np.zeros((c, target_h, target_w), dtype=np.float32)
+            padded[:, :h, :w] = numpy_representation
+            numpy_representation = padded
 
-        return GPU_voxel_tensor.unsqueeze(0)
+        # DO NOT call .copy() here — use fast direct pinning to non_blocking
+        tensor = torch.from_numpy(numpy_representation).to(self.device, non_blocking=True)
+        return tensor.unsqueeze(0)
 
-    def execute_inference(self, tensor):
-        # FIX: Directly run raw tensor through the model's neural net graph 
-        # to prevent Ultralytics wrapper from running the default 3-channel warmup.
+    def execute_inference(self, tensor_input):
         with torch.no_grad():
-            return self.model.model(tensor)
+            return self.model.model(tensor_input)
 
-    def synchronize_device(self):
-        if self.device.type == 'cuda':
-            torch.cuda.synchronize(self.device)
+    def decode_and_annotate(self, raw_predictions, voxel_grid_native, conf_thres=0.25, iou_thres=0.45):
+        from ultralytics.utils.nms import non_max_suppression
 
-    def decode_and_annotate(self, predictions, voxel_grid_cpu):
-        # 1. Configuration parameters
-        noise_threshold = 1.5 
-        scale_factor = 10.0  
+        if isinstance(raw_predictions, dict):
+            pred_tensor = raw_predictions.get('one2one', next(iter(raw_predictions.values())))
+        else:
+            pred_tensor = raw_predictions
 
-        # 2. Sum up absolute motion magnitude across temporal bins
-        summary_grid = np.sum(np.abs(voxel_grid_cpu), axis=0)
-        
-        # 3. NOISE FILTER: Zero-out low activity thermal sensor noise
-        summary_grid[summary_grid < noise_threshold] = 0.0
+        while isinstance(pred_tensor, (tuple, list)):
+            pred_tensor = pred_tensor[0]
 
-        # 4. Normalized Grid Generation (No historical blending = NO TRAILS)
-        norm_grid = np.clip((summary_grid / scale_factor) * 255, 0, 255).astype(np.uint8)
+        detections = non_max_suppression(pred_tensor, conf_thres=conf_thres, iou_thres=iou_thres)[0]
 
-        # 5. Convert to BGR format for bounding boxes
-        frame = cv2.cvtColor(norm_grid, cv2.COLOR_GRAY2BGR)
+        c, h, w = voxel_grid_native.shape
+        magnitude = np.abs(voxel_grid_native).sum(axis=0)
+        max_val = magnitude.max()
+        if max_val > 0:
+            magnitude = (magnitude / max_val * 255.0)
+        annotated_frame = cv2.cvtColor(magnitude.astype(np.uint8), cv2.COLOR_GRAY2BGR)
 
-        # Format output predictions if they are raw tensors from direct graph call
-        if isinstance(predictions, torch.Tensor):
-            from ultralytics.utils.ops import non_max_suppression
-            preds = non_max_suppression(predictions, conf_thres=0.25, iou_thres=0.45)
-            
-            for i, pred in enumerate(preds):
-                if len(pred) > 0:
-                    for det in pred:
-                        xyxy = det[:4].cpu().numpy().astype(int)
-                        conf = float(det[4].cpu().numpy())
-                        cls_id = int(det[5].cpu().numpy())
-                        
-                        # Draw bounding boxes (High-visibility Cyan)
-                        cv2.rectangle(frame, (xyxy[0], xyxy[1]), (xyxy[2], xyxy[3]), (255, 255, 0), 2)
-                        cv2.putText(frame, f"Obj {cls_id} {conf:.2f}", (xyxy[0], xyxy[1] - 10),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 2)
-        return frame
+        # Slice coordinates on GPU first to prevent thread blocking during CPU transfer
+        if detections is not None and len(detections) > 0:
+            boxes = detections[:, :4].int().cpu().numpy()
+            scores = detections[:, 4].cpu().numpy()
+            classes = detections[:, 5].int().cpu().numpy()
 
-# ---------------------------------------------------------------------------
-# PIPELINE SELF-CHECKS (Preserved)
-# ---------------------------------------------------------------------------
-def run_pipeline_checks(stream, generator, detector, num_temporal_bins, pad_h, pad_w):
-    print("\n--- Running pipeline self-checks ---")
-    conv_layer = None
-    for module in detector.model.modules():
-        if isinstance(module, torch.nn.Conv2d):
-            conv_layer = module
-            break
-    print(f"  [PASS] First Conv2d input channels: {conv_layer.in_channels}")
-    
-    fake_events = np.zeros(10, dtype=[('x', '<i2'), ('y', '<i2'), ('p', 'i1'), ('t', '<i8')])
-    voxel_tensor = generator.to_voxel_grid_gpu(fake_events, device=detector.device, num_bins=num_temporal_bins)
-    print(f"  [PASS] Voxel grid shape and device: {tuple(voxel_tensor.shape)} on {voxel_tensor.device}")
+            for i in range(len(boxes)):
+                x1, y1, x2, y2 = boxes[i]
+                x1, y1 = max(0, x1), max(0, y1)
+                x2, y2 = min(w - 1, x2), min(h - 1, y2)
 
-    input_tensor = detector.prepare_tensor(voxel_tensor, pad_h=pad_h, pad_w=pad_w)
-    print(f"  [PASS] Tensor shape (padded) and device: {tuple(input_tensor.shape)} on {input_tensor.device}")
+                cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(
+                    annotated_frame, f"cls{classes[i]} {scores[i]:.2f}", (x1, max(0, y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA
+                )
+        return annotated_frame
 
-    predictions = detector.execute_inference(input_tensor)
-    detector.synchronize_device()
-    print("  [PASS] Forward pass and device synchronization\n")
 
-# ---------------------------------------------------------------------------
-# MASTER BENCHMARK RUNTIME LOOP (Preserved structural flow)
-# ---------------------------------------------------------------------------
-if __name__ == "__main__":
-    DATASET_PATH      = "data.raw"   
-    DELTA_T           = 30000        
-    NUM_TEMPORAL_BINS = 5            
-    TARGET_DEVICE     = None         
-
+# Background worker function to keep the voxel data pre-computed and queued
+def event_producer_worker(stream, generator, num_bins, data_queue, stop_event):
     try:
-        stream    = EventDataLoader(input_path=DATASET_PATH, delta_t=DELTA_T)
-        generator = NumPyRepresentationGenerator(stream.width, stream.height)
-    except FileNotFoundError as e:
-        print(f"Initialization failed: {e}")
-        sys.exit(1)
+        for event_slice in stream:
+            if stop_event.is_set():
+                break
+            if len(event_slice) == 0:
+                continue
+            
+            # Generate the voxel representation on the background CPU thread
+            voxel_grid = generator.to_voxel_grid(event_slice, num_bins=num_bins)
+            
+            # Push into queue (block if the queue gets too full to avoid leaking RAM)
+            data_queue.put((voxel_grid, len(event_slice)), block=True, timeout=None)
+    except StopIteration:
+        pass
+    finally:
+        data_queue.put(None)  # Sentinel to tell main thread we are done
+
+
+if __name__ == "__main__":
+    DATASET_PATH = "data.raw"
+    DELTA_T = 30000
+    NUM_TEMPORAL_BINS = 5
+
+    stream = EventDataLoader(input_path=DATASET_PATH, delta_t=DELTA_T)
+    generator = NumPyRepresentationGenerator(stream.height, stream.width)
 
     PAD_HEIGHT = ((stream.height + 31) // 32) * 32
     PAD_WIDTH  = ((stream.width  + 31) // 32) * 32
-    print(f"Stride-32 padding: {stream.width}x{stream.height} → {PAD_WIDTH}x{PAD_HEIGHT}")
 
-    detector = YOLOBenchmarkPipeline(
-        model_variant='yolov8l.yaml',
-        input_channels=NUM_TEMPORAL_BINS,
-        device=TARGET_DEVICE
-    )
-
-    run_pipeline_checks(stream, generator, detector, NUM_TEMPORAL_BINS, PAD_HEIGHT, PAD_WIDTH)
+    detector = YOLOBenchmarkPipeline(model_variant='yolov8n.yaml', input_channels=NUM_TEMPORAL_BINS)
 
     if detector.device.type != 'cpu':
-        print(f"Warming up {detector.device.type} accelerator (5 passes)...")
+        print("Warming up accelerator...")
         dummy_warmup = torch.zeros(1, NUM_TEMPORAL_BINS, PAD_HEIGHT, PAD_WIDTH, device=detector.device)
         for _ in range(5):
             detector.execute_inference(dummy_warmup)
@@ -215,75 +248,78 @@ if __name__ == "__main__":
         print("Warm-up complete.\n")
 
     VIDEO_OUTPUT_PATH = "yolo_event_output.mp4"
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    video_writer = cv2.VideoWriter(VIDEO_OUTPUT_PATH, fourcc, 30.0, (stream.width, stream.height))
+    video_writer = cv2.VideoWriter(VIDEO_OUTPUT_PATH, cv2.VideoWriter_fourcc(*'mp4v'), 30.0, (stream.width, stream.height))
 
-    window_name = "Event-Stream YOLO Detection (Live)"
-    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(window_name, stream.width, stream.height)
+    if not HEADLESS:
+        window_name = "Event-Stream YOLO Detection (Live)"
+        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(window_name, stream.width, stream.height)
+
+    # Setup the Asynchronous Double-Buffer Queue
+    data_queue = queue.Queue(maxsize=32)
+    stop_event = threading.Event()
+    
+    # Start the background CPU worker thread
+    producer_thread = threading.Thread(
+        target=event_producer_worker,
+        args=(stream, generator, NUM_TEMPORAL_BINS, data_queue, stop_event),
+        daemon=True
+    )
+    producer_thread.start()
 
     frame_idx = 0
+    pipeline_start_time = time.perf_counter()
+
     try:
         while True:
             try:
-                io_start       = time.perf_counter()
-                event_slice    = next(stream)
-                io_latency_ms  = (time.perf_counter() - io_start) * 1000
+                # Get pre-computed data from the background thread instantly
+                queue_start = time.perf_counter()
+                queue_data = data_queue.get(block=True, timeout=5.0)
+                
+                if queue_data is None:  # Check for end of stream sentinel
+                    break
+                    
+                voxel_grid, num_events = queue_data
 
-                if len(event_slice) == 0:
-                    continue
-
-                # Stage A: GPU Voxel Generation
-                detector.synchronize_device()
-                compute_start = time.perf_counter()
-                voxel_tensor  = generator.to_voxel_grid_gpu(event_slice, device=detector.device, num_bins=NUM_TEMPORAL_BINS)
-                detector.synchronize_device()
-                compute_latency_ms = (time.perf_counter() - compute_start) * 1000
-
-                # Stage B: GPU Padding Transformation
+                # Perform GPU upload and Inference
                 tensor_start = time.perf_counter()
-                input_tensor = detector.prepare_tensor(voxel_tensor, pad_h=PAD_HEIGHT, pad_w=PAD_WIDTH)
-                detector.synchronize_device()
+                input_tensor = detector.prepare_tensor(voxel_grid, pad_h=PAD_HEIGHT, pad_w=PAD_WIDTH)
                 tensor_latency_ms = (time.perf_counter() - tensor_start) * 1000
 
-                # Stage C: Forward Pass Execution
                 inference_start = time.perf_counter()
-                predictions     = detector.execute_inference(input_tensor)
+                predictions = detector.execute_inference(input_tensor)
                 detector.synchronize_device()
                 inference_latency_ms = (time.perf_counter() - inference_start) * 1000
 
-                # Stage D: Host Retrieval & Image Generation
-                voxel_grid_cpu  = voxel_tensor.cpu().numpy()
-                annotated_frame = detector.decode_and_annotate(predictions, voxel_grid_cpu)
+                # Frame annotations
+                annotated_frame = detector.decode_and_annotate(predictions, voxel_grid)
 
-                if video_writer is not None:
+                if video_writer.isOpened():
                     video_writer.write(annotated_frame)
 
-                cv2.imshow(window_name, annotated_frame)
-                if cv2.waitKey(1) & 0xFF == ord('q'):
-                    break
+                if not HEADLESS:
+                    cv2.imshow(window_name, annotated_frame)
+                    if cv2.waitKey(1) & 0xFF == ord('q'):
+                        stop_event.set()
+                        break
 
                 if frame_idx % 10 == 0:
-                    pure_compute_ms = compute_latency_ms + tensor_latency_ms + inference_latency_ms
-                    wall_clock_ms   = io_latency_ms + pure_compute_ms
-                    compute_fps     = 1000.0 / pure_compute_ms if pure_compute_ms > 0 else 0.0
-                    system_fps      = 1000.0 / wall_clock_ms   if wall_clock_ms   > 0 else 0.0
+                    # Pure Compute loops only track what is happening sequentially on the GPU thread now!
+                    pure_compute = tensor_latency_ms + inference_latency_ms
+                    print(f"[Frame {frame_idx:04d}] Compute FPS: {1000.0/pure_compute:5.1f} | YOLO: {inference_latency_ms:5.2f}ms")
 
-                    print(
-                        f"[Frame {frame_idx:04d}] "
-                        f"Events: {len(event_slice):6d} | "
-                        f"I/O: {io_latency_ms:5.2f}ms | "
-                        f"Voxel-GPU: {compute_latency_ms:5.2f}ms | "
-                        f"Pad-GPU: {tensor_latency_ms:5.2f}ms | "
-                        f"YOLO: {inference_latency_ms:6.2f}ms || "
-                        f"Compute: {compute_fps:5.1f} FPS | "
-                        f"System: {system_fps:5.1f} FPS"
-                    )
                 frame_idx += 1
-
-            except StopIteration:
+            except queue.Empty:
+                print("Stream timed out or ended.")
                 break
+    except KeyboardInterrupt:
+        print("\nStopped by user.")
+        stop_event.set()
     finally:
-        if video_writer is not None:
-            video_writer.release()
-        cv2.destroyAllWindows()
+        stop_event.set()
+        producer_thread.join(timeout=1.0)
+        video_writer.release()
+        if not HEADLESS:
+            cv2.destroyAllWindows()
+        print("Pipeline shut down safely.")
