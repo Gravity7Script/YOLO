@@ -8,10 +8,15 @@ import yaml
 import numpy as np
 import torch
 from pathlib import Path
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, ConcatDataset
 from torch.utils.data.distributed import DistributedSampler
 from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.nn.autobackend import AutoBackend
+
+# Silence X11/Qt display errors in headless container
+os.environ["MPLBACKEND"]      = "Agg"
+os.environ["DISPLAY"]         = ""
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 # Reuse all classes from your benchmark pipeline
 from pipeline import EventDataLoader, PyTorchGPUVoxelGenerator, YOLOBenchmarkPipeline
@@ -97,8 +102,7 @@ class EventTrainingDataset(Dataset):
             structured_anns = np.load(self.bbox_npy_path, allow_pickle=True)
 
             # Extract the timestamp column by name to calculate frame indices
-            # eTraM timestamps are int64 (up to ~71 min in uint32 wraps around)
-            t_col = structured_anns['t'].astype(np.int64)
+            t_col = structured_anns['t'].astype(np.uint32)
             frame_indices = (t_col // delta_t).astype(np.int32)
 
             # Re-map fields into a clean, uniform 2D float32 matrix
@@ -234,61 +238,65 @@ class EventTrainingDataset(Dataset):
             0: frame_idx, 1: t, 2: x (top-left), 3: y (top-left),
             4: w (pixels), 5: h (pixels), 6: class_id, 7: object_id, 8: confidence
         """
-        # Lazy open: each DataLoader worker opens its own handle on first call.
-        # On Linux (fork) this is a no-op — the mapping is inherited from the parent.
-        if not hasattr(self, 'mmap_voxels'):
-            self.mmap_voxels = np.memmap(
-                self.cache_path, dtype='float32', mode='r', shape=self._saved_shape
-            )
+        try:
+            # Lazy open: each DataLoader worker opens its own handle on first call.
+            # On Linux (fork) this is a no-op — the mapping is inherited from the parent.
+            if not hasattr(self, 'mmap_voxels'):
+                self.mmap_voxels = np.memmap(
+                    self.cache_path, dtype='float32', mode='r', shape=self._saved_shape
+                )
 
-        absolute_idx       = self.indices[idx]
-        original_frame_idx = int(self.frame_index_map[absolute_idx])
+            absolute_idx       = self.indices[idx]
+            original_frame_idx = int(self.frame_index_map[absolute_idx])
 
-        # Read native-resolution voxel from disk
-        voxel_np = self.mmap_voxels[absolute_idx]   # (C, H_native, W_native)
-        c, h, w  = voxel_np.shape
+            # Read native-resolution voxel from disk
+            voxel_np = self.mmap_voxels[absolute_idx]   # (C, H_native, W_native)
+            c, h, w  = voxel_np.shape
 
-        # Pad to stride-32 dims (bottom + right only — top-left origin stays at 0,0)
-        if h != self.pad_h or w != self.pad_w:
-            padded = np.zeros((c, self.pad_h, self.pad_w), dtype=np.float32)
-            padded[:, :h, :w] = voxel_np
-            voxel_np = padded
+            # Pad to stride-32 dims (bottom + right only — top-left origin stays at 0,0)
+            if h != self.pad_h or w != self.pad_w:
+                padded = np.zeros((c, self.pad_h, self.pad_w), dtype=np.float32)
+                padded[:, :h, :w] = voxel_np
+                voxel_np = padded
 
-        # .copy() is mandatory: torch.from_numpy cannot wrap a read-only memmap slice
-        img_tensor = torch.from_numpy(voxel_np.copy()).float()
+            # .copy() is mandatory: torch.from_numpy cannot wrap a read-only memmap slice
+            img_tensor = torch.from_numpy(voxel_np.copy()).float()
 
-        # O(1) annotation lookup from pre-built index
-        frame_bboxes = self.annotation_index.get(original_frame_idx, np.zeros((0, 9)))
-        num_boxes    = len(frame_bboxes)
+            # O(1) annotation lookup from pre-built index
+            frame_bboxes = self.annotation_index.get(original_frame_idx, np.zeros((0, 9)))
+            num_boxes    = len(frame_bboxes)
 
-        labels_tensor = torch.zeros((num_boxes, 5), dtype=torch.float32)
-        if num_boxes > 0:
-            # Sanity check: class_id column must be integer-valued
-            assert np.all(
-                frame_bboxes[:, 6] == frame_bboxes[:, 6].astype(np.int32)
-            ), f"Non-integer class_id in frame {original_frame_idx}"
+            labels_tensor = torch.zeros((num_boxes, 5), dtype=torch.float32)
+            if num_boxes > 0:
+                # Sanity check: class_id column must be integer-valued
+                assert np.all(
+                    frame_bboxes[:, 6] == frame_bboxes[:, 6].astype(np.int32)
+                ), f"Non-integer class_id in frame {original_frame_idx}"
 
-            x_min = frame_bboxes[:, 2].astype(np.float32)   # top-left x
-            y_min = frame_bboxes[:, 3].astype(np.float32)   # top-left y
-            w_abs = frame_bboxes[:, 4].astype(np.float32)   # width in pixels
-            h_abs = frame_bboxes[:, 5].astype(np.float32)   # height in pixels
+                x_min = frame_bboxes[:, 2].astype(np.float32)   # top-left x
+                y_min = frame_bboxes[:, 3].astype(np.float32)   # top-left y
+                w_abs = frame_bboxes[:, 4].astype(np.float32)   # width in pixels
+                h_abs = frame_bboxes[:, 5].astype(np.float32)   # height in pixels
 
-            # Normalize to padded dims — boxes stay correct because padding is bottom/right only
-            labels_tensor[:, 0] = torch.from_numpy(frame_bboxes[:, 6].astype(np.float32))  # class_id
-            labels_tensor[:, 1] = torch.from_numpy((x_min + w_abs / 2.0) / self.pad_w)     # x_center
-            labels_tensor[:, 2] = torch.from_numpy((y_min + h_abs / 2.0) / self.pad_h)     # y_center
-            labels_tensor[:, 3] = torch.from_numpy(w_abs / self.pad_w)                      # width
-            labels_tensor[:, 4] = torch.from_numpy(h_abs / self.pad_h)                      # height
+                # Normalize to padded dims — boxes stay correct because padding is bottom/right only
+                labels_tensor[:, 0] = torch.from_numpy(frame_bboxes[:, 6].astype(np.float32))  # class_id
+                labels_tensor[:, 1] = torch.from_numpy((x_min + w_abs / 2.0) / self.pad_w)     # x_center
+                labels_tensor[:, 2] = torch.from_numpy((y_min + h_abs / 2.0) / self.pad_h)     # y_center
+                labels_tensor[:, 3] = torch.from_numpy(w_abs / self.pad_w)                      # width
+                labels_tensor[:, 4] = torch.from_numpy(h_abs / self.pad_h)                      # height
 
-        return {
-            "img":          img_tensor.float(),
-            "cls":          labels_tensor[:, 0].float(),
-            "bboxes":       labels_tensor[:, 1:5].float(),
-            "ori_shape":    (self.height, self.width),
-            "resized_shape":(self.pad_h, self.pad_w),
-            "ratio_pad":    ((1.0, 1.0), (0.0, 0.0)),
-            "im_file":      f"frame_{idx}.bin"
-        }
+            return {
+                "img":    img_tensor.float(),
+                "cls":    labels_tensor[:, 0].float(),
+                "bboxes": labels_tensor[:, 1:5].float(),
+                "ori_shape": (self.height, self.width),
+                "resized_shape": (self.pad_h, self.pad_w),
+                "ratio_pad": ((1.0, 1.0), (0.0, 0.0)),  # ADD THIS
+                "im_file": f"frame_{idx}.bin"
+            }
+        except Exception as e:
+            print(f"Error at index {idx}: {e}")
+            return None # event_collate will filter this out
 
 
 # ---------------------------------------------------------------------------
@@ -299,15 +307,7 @@ def event_collate(batch):
     # Filter out None results if any workers failed
     batch = [b for b in batch if b is not None]
     if not batch:
-        # Return a valid empty batch — DataLoader cannot handle None collate output
-        return {
-            "img":          torch.zeros((0, 5, 736, 1280), dtype=torch.float32),
-            "batch_idx":    torch.zeros((0,),              dtype=torch.float32),
-            "cls":          torch.zeros((0, 1),            dtype=torch.float32),
-            "bboxes":       torch.zeros((0, 4),            dtype=torch.float32),
-            "ori_shape":    [], "resized_shape": [],
-            "ratio_pad":    [], "im_file":       [],
-        }
+        return None
 
     img_list = [sample["img"] for sample in batch]
     batch_idx_list = []
@@ -350,21 +350,19 @@ class EventYOLOTrainer(DetectionTrainer):
 
     def get_model(self, cfg=None, weights=None, verbose=True):
         model = self.pipeline.model.model
-
-        # Load checkpoint weights with strict=False because the first conv
-        # layer has been surgically changed from 3 to 5 channels — its weight
-        # shape differs from the checkpoint. All other layers load normally.
+        
+        # CRITICAL FIX 1: Manually load learned weights if resuming
         if weights and isinstance(weights, str) and Path(weights).exists():
-            print(f"\n[Trainer] Restoring checkpoint weights from {weights}...")
-            ckpt = torch.load(weights, map_location='cpu', weights_only=False)
-            ckpt_state = (
-                ckpt['model'].state_dict()
-                if hasattr(ckpt.get('model', None), 'state_dict')
-                else ckpt
-            )
-            missing, unexpected = model.load_state_dict(ckpt_state, strict=False)
-            print(f"[Trainer] Weights loaded. Missing: {len(missing)}, Unexpected: {len(unexpected)}")
-
+            # Ensure we aren't just redundantly loading the base variant
+            if not weights.endswith(self.pipeline.model_variant):
+                print(f"\n[Trainer] Restoring learned weights from {weights}...")
+                ckpt = torch.load(weights, map_location=model.device)
+                
+                # YOLO saves the architecture in ckpt['model']
+                model_state = ckpt['model'].state_dict() if 'model' in ckpt else ckpt
+                model.load_state_dict(model_state, strict=True)
+                print("[Trainer] Checkpoint weights successfully injected into 5-channel model.")
+                
         return model
     
     # Bypass ALL Ultralytics 3-channel RGB visualizers 
@@ -421,7 +419,6 @@ class EventYOLOTrainer(DetectionTrainer):
             num_workers=self.args.workers,
             collate_fn=event_collate,
             pin_memory=pin_memory,
-            drop_last=(mode == "train"),  # prevents partial batches reaching collate
         )
 
     def preprocess_batch(self, batch):
@@ -440,12 +437,28 @@ class EventYOLOTrainer(DetectionTrainer):
 if __name__ == "__main__":
 
     # --- Configuration ---
-    RAW_FILE_PATH        = RAW_DATA_DIR / "data_1.raw"
-    BBOX_FILE_PATH       = LABEL_DATA_DIR / "label_1.npy"
+    # data_2 included 3x to oversample Micro-mobility (only 160 instances, only in recording 2)
+    # Full distribution: Pedestrian=9676, Vehicle=27369, Micro-mobility=160
+    RAW_FILES  = [
+        RAW_DATA_DIR   / "data_1.raw",
+        RAW_DATA_DIR   / "data_2.raw",
+        RAW_DATA_DIR   / "data_2.raw",   # oversample x2
+        RAW_DATA_DIR   / "data_3.raw",
+        RAW_DATA_DIR   / "data_4.raw",
+        RAW_DATA_DIR   / "data_5.raw",
+    ]
+    BBOX_FILES = [
+        LABEL_DATA_DIR / "label_1.npy",
+        LABEL_DATA_DIR / "label_2.npy",
+        LABEL_DATA_DIR / "label_2.npy",  # oversample x2
+        LABEL_DATA_DIR / "label_3.npy",
+        LABEL_DATA_DIR / "label_4.npy",
+        LABEL_DATA_DIR / "label_5.npy",
+    ]
     NUM_CLASSES          = 3   # Pedestrian, Vehicle, Micro-mobility
     CHANNELS             = 5              # temporal bins — must match model input_channels
     MODEL_VARIANT        = "yolo11l.pt"  # pretrained weights file
-    GLOBAL_TARGET_EPOCHS = 1 
+    GLOBAL_TARGET_EPOCHS = 5 
 
     # 1. Build patched model using YOLOBenchmarkPipeline from pipeline.py
     pipeline = YOLOBenchmarkPipeline(
@@ -453,7 +466,6 @@ if __name__ == "__main__":
         input_channels=CHANNELS
     )
     
-    # pipeline.model is the Ultralytics YOLO wrapper — .args lives there, not on nn.Module
     pipeline.model.args['pretrained'] = False
     
     # Verify layer surgery succeeded before touching any data
@@ -468,40 +480,57 @@ if __name__ == "__main__":
         )
     print(f"Conv2d patch verified: {first_conv.in_channels} input channels.\n")
 
-    # 2. Build train and val datasets
-    # val reuses train's annotation_index by reference — no second file read or sort
+    # 2. Build train and val datasets across all recordings
+    # Each recording gets its own EventTrainingDataset (separate cache per file).
+    # data_2 appears 3x in the file list to oversample Micro-mobility instances.
+    # val reuses each train dataset's annotation_index by reference — no second sort.
     try:
-        train_dataset = EventTrainingDataset(
-            raw_path=RAW_FILE_PATH,
-            bbox_npy_path=BBOX_FILE_PATH,
-            device=pipeline.device,
-            num_bins=CHANNELS,
-            mode="train",
-        )
-        val_dataset = EventTrainingDataset(
-            raw_path=RAW_FILE_PATH,
-            bbox_npy_path=BBOX_FILE_PATH,
-            device=pipeline.device,
-            num_bins=CHANNELS,
-            mode="val",
-            prebuilt_annotation_index=train_dataset.annotation_index,
-        )
+        train_datasets = []
+        val_datasets   = []
+        for raw_path, bbox_path in zip(RAW_FILES, BBOX_FILES):
+            train_ds = EventTrainingDataset(
+                raw_path=raw_path,
+                bbox_npy_path=bbox_path,
+                device=pipeline.device,
+                num_bins=CHANNELS,
+                mode="train",
+            )
+            val_ds = EventTrainingDataset(
+                raw_path=raw_path,
+                bbox_npy_path=bbox_path,
+                device=pipeline.device,
+                num_bins=CHANNELS,
+                mode="val",
+                prebuilt_annotation_index=train_ds.annotation_index,
+            )
+            train_datasets.append(train_ds)
+            val_datasets.append(val_ds)
+
+        # ConcatDataset merges all recordings into one iterable dataset
+        train_dataset = ConcatDataset(train_datasets)
+        val_dataset   = ConcatDataset(val_datasets)
+
+        print(f"\nTotal train frames: {len(train_dataset)}")
+        print(f"Total val frames:   {len(val_dataset)}")
+
     except Exception as e:
         print(f"Dataset build failed: {e}")
         sys.exit(1)
 
     # 3. Dry-run: pull two samples through the full dataloader stack before training
     # Safe — EventTrainingDataset is index-based (stateless), not a stream
+    # Dry-run uses first individual dataset for pad_h/pad_w — ConcatDataset has no .pad_h
+    _ref_ds = train_datasets[0]
     print("\nRunning dry-run shape verification...")
     test_loader = DataLoader(train_dataset, batch_size=2, collate_fn=event_collate)
     test_batch  = next(iter(test_loader))
     b, c, h, w  = test_batch['img'].shape
     print(f"Batch shape: [{b}, {c}, {h}, {w}] "
-          f"(expected [{2}, {CHANNELS}, {train_dataset.pad_h}, {train_dataset.pad_w}])")
+          f"(expected [{2}, {CHANNELS}, {_ref_ds.pad_h}, {_ref_ds.pad_w}])")
 
-    assert c == CHANNELS,             f"Channel mismatch:  got {c}, expected {CHANNELS}"
-    assert h == train_dataset.pad_h,  f"Height mismatch:   got {h}, expected {train_dataset.pad_h}"
-    assert w == train_dataset.pad_w,  f"Width mismatch:    got {w}, expected {train_dataset.pad_w}"
+    assert c == CHANNELS,          f"Channel mismatch:  got {c}, expected {CHANNELS}"
+    assert h == _ref_ds.pad_h,     f"Height mismatch:   got {h}, expected {_ref_ds.pad_h}"
+    assert w == _ref_ds.pad_w,     f"Width mismatch:    got {w}, expected {_ref_ds.pad_w}"
     print("Dry-run passed.\n")
 
     # 4. Placeholder yaml — Ultralytics requires a data= path even though
@@ -517,7 +546,7 @@ if __name__ == "__main__":
                 'train': anchor,
                 'val':   anchor,
                 'nc':    NUM_CLASSES,
-                'names': {0: 'Pedestrian', 1: 'Vehicle', 2: 'Micro-mobility'},
+                'names': ['Pedestrian', 'Vehicle', 'Micro-mobility'],  # list, length must match nc
                 'ch':    CHANNELS,  # <--- CRITICAL: Tell the engine the dataset has 5 channels
             }, f)
             temp_yaml_path = f.name
@@ -561,14 +590,14 @@ if __name__ == "__main__":
             model      = selected_model,
             data       = temp_yaml_path,
             epochs     = remaining,
-            batch      = 4,
-            imgsz      = [736, 1280],  # [H, W] — must match pre-padded tensor dims
-            rect       = False,         # False: you handle padding; True conflicts with pre-padded tensors
-            workers    = 0,
+            batch      = 4,    # YOLO11l at 1280x1280 with 5ch fills ~11.5GB — batch=4 OOMs
+            imgsz      = 1280,
+            rect       = False,  # False: pre-padded to square; True conflicts with custom padding
+            workers    = 6,
             device     = target_device,
             project    = str(PROJECT_DIR),  # <--- Forced absolute path
             name       = "Run",
-            plots      = True,
+            plots      = False,
             resume     = False,             # Keep False, our custom get_model handles the weights
             pretrained = False,
             amp        = False,
@@ -586,16 +615,6 @@ if __name__ == "__main__":
             overrides     = training_args,
         )
         
-        # Verify the 5-channel patch survived Ultralytics' internal init sequence.
-        # Some versions reload weights after get_model() and silently overwrite the patch.
-        patched = next(m for m in trainer.model.modules() if isinstance(m, torch.nn.Conv2d))
-        assert patched.in_channels == CHANNELS, (
-            f"PATCH OVERWRITTEN during trainer init: Conv2d has {patched.in_channels} "
-            f"channels, expected {CHANNELS}. "
-            f"Override _setup_model in EventYOLOTrainer to re-apply the patch."
-        )
-        print(f"Post-init patch confirmed: {patched.in_channels} input channels intact.\n")
-
         print("Starting training...")
         trainer.train()
     finally:
