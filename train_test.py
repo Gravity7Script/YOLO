@@ -15,26 +15,27 @@ from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.nn.autobackend import AutoBackend
 import ultralytics.utils.checks
 
-# Silence X11/Qt display errors in headless container
+# Suppress GUI display errors in headless environments
 os.environ["MPLBACKEND"]      = "Agg"
 os.environ["DISPLAY"]         = ""
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-# Reuse all classes from your benchmark pipeline
+# Import custom event data loading and voxel generation components from pipeline
 from pipeline import EventDataLoader, PyTorchGPUVoxelGenerator, YOLOBenchmarkPipeline
 
-# Paths to data inside the container
+# Define directories for input raw events and ground-truth label files
 RAW_DATA_DIR   = Path("/usr/src/app/data/raw_data")
 LABEL_DATA_DIR = Path("/usr/src/app/data/label_data")
 
 
-# ---------------------------------------------------------------------------
-# DATASET
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Dataset Definition
+# ===========================================================================
 
 class EventTrainingDataset(Dataset):
     """
-    Zero-Leak Direct File I/O Dataset. Bypasses memmap and RAM bloat completely.
+    Direct File I/O Dataset for Event Voxel Streams.
+    Bypasses memory mapping and RAM bloat to prevent OOM errors in container environments.
     """
     def __init__(self, raw_path, bbox_npy_path, device,
                  num_bins=3, delta_t=33333, mode="train", 
@@ -61,9 +62,7 @@ class EventTrainingDataset(Dataset):
         self.pad_h = 1280
         self.pad_w = 1280
 
-        # -------------------------------------------------------------------
-        # Annotation indexing
-        # -------------------------------------------------------------------
+        # Mapping bounding box annotations to voxel frame index offsets
         if prebuilt_annotation_index is not None:
             self.annotation_index  = prebuilt_annotation_index
             total_annotated_frames = (
@@ -99,9 +98,7 @@ class EventTrainingDataset(Dataset):
             self.annotation_index  = {int(k): g for k, g in zip(keys, groups)}
             total_annotated_frames = int(keys.max() + 1) if len(keys) > 0 else 0
 
-        # -------------------------------------------------------------------
-        # Build on-disk voxel cache if missing
-        # -------------------------------------------------------------------
+        # Verify on-disk cache files and trigger generation if missing
         cache_missing = (
             not os.path.exists(self.cache_path) or
             not os.path.exists(self.shape_path) or
@@ -123,7 +120,7 @@ class EventTrainingDataset(Dataset):
             else np.arange(split_idx, total_cached_frames)
         )
 
-        # Pre-calculate byte strides for O(1) jump reads during training
+        # Pre-calculate file boundaries for fast binary seek operations
         self.bytes_per_element = 4  # float32 size
         self.elements_per_frame = self.num_bins * self.pad_h * self.pad_w
         self.bytes_per_frame = self.elements_per_frame * self.bytes_per_element
@@ -186,7 +183,7 @@ class EventTrainingDataset(Dataset):
         absolute_idx       = self.indices[idx]
         original_frame_idx = int(self.frame_index_map[absolute_idx])
 
-        # FIX 1: Direct selective disk offset reading. Replaces RAM dumping and avoids memmap OOMs.
+        # Read specific frame from cache using binary offsets to prevent memory footprint growth
         offset = absolute_idx * self.bytes_per_frame
         with open(self.cache_path, 'rb') as f:
             f.seek(offset)
@@ -195,7 +192,7 @@ class EventTrainingDataset(Dataset):
         voxel_np = np.frombuffer(raw_bytes, dtype=np.float32).reshape(self.num_bins, self.pad_h, self.pad_w)
         img_tensor = torch.from_numpy(voxel_np.copy())
         
-        # NOTE: nan_to_num removed from here to prevent CPU worker performance degradation
+        # Cleanup of NaNs/Infs is delegated to the GPU to avoid slowing down CPU dataloader workers
         
         frame_bboxes = self.annotation_index.get(original_frame_idx, np.zeros((0, 9)))
         
@@ -248,11 +245,14 @@ class EventTrainingDataset(Dataset):
         }
 
 
-# ---------------------------------------------------------------------------
-# COLLATE
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Collate Function
+# ===========================================================================
 
 def event_collate(batch):
+    """
+    Collates individual data samples into a batch.
+    """
     batch = [b for b in batch if b is not None]
     if not batch:
         return {
@@ -291,11 +291,14 @@ def event_collate(batch):
     }
 
 
-# ---------------------------------------------------------------------------
-# TRAINER
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Custom YOLO Trainer
+# ===========================================================================
 
 class EventYOLOTrainer(DetectionTrainer):
+    """
+    Custom YOLO trainer subclass that links custom pipeline logic and event datasets.
+    """
     def __init__(self, pipeline, train_dataset, val_dataset, overrides=None):
         self.pipeline      = pipeline
         self.train_dataset = train_dataset
@@ -304,13 +307,19 @@ class EventYOLOTrainer(DetectionTrainer):
         self.add_callback("on_train_batch_end", self.check_loss_sanity)
 
     def check_loss_sanity(self, trainer):
+        """
+        Monitors loss metrics and terminates training if NaN or Inf values are detected.
+        """
         if hasattr(trainer, 'loss_items') and trainer.loss_items is not None:
             loss_vals = [float(x) for x in trainer.loss_items]
             if any(np.isnan(x) or np.isinf(x) for x in loss_vals):
-                print("\n🚨 CRITICAL METRIC ALERT: NaN OR INF DETECTED IN LOSS REGISTERS! Terminating.")
+                print("\n🚨 Loss anomaly detected (NaN or Inf). Terminating execution.")
                 sys.exit(1)
 
     def get_model(self, cfg=None, weights=None, verbose=True):
+        """
+        Retrieves the underlying model, optionally restoring state from checkpoint weights.
+        """
         model = self.pipeline.model.model
         if weights and isinstance(weights, str) and Path(weights).exists():
             print(f"\n[Trainer] Restoring checkpoint from {weights}...")
@@ -333,13 +342,16 @@ class EventYOLOTrainer(DetectionTrainer):
         model_ref = self.model 
 
         def patched_val_preprocess(batch):
+            """
+            Preprocesses validation batches on GPU and handles NaN/Inf values.
+            """
             if not hasattr(validator, '_cached_device'):
                 validator._cached_device = next(model_ref.parameters()).device
             device = validator._cached_device
             model_dtype = next(model_ref.parameters()).dtype
             
             batch["img"] = batch["img"].to(device, non_blocking=True).to(model_dtype)
-            # FIX 2A: Tensor optimization sanitation executed globally on GPU
+            # Standardize invalid values globally on the GPU
             batch["img"] = torch.nan_to_num(batch["img"], nan=0.0, posinf=1.0, neginf=-1.0)
             
             for k in ["batch_idx", "cls", "bboxes"]:
@@ -351,6 +363,9 @@ class EventYOLOTrainer(DetectionTrainer):
         return validator
 
     def final_eval(self):
+        """
+        Executes final evaluation while overriding the warmup step to support the custom input channels.
+        """
         print("\nIntercepting AutoBackend.warmup to force custom channel dummy tensor...")
         original_warmup = AutoBackend.warmup
         runtime_channels = next(m for m in self.pipeline.model.model.modules() if isinstance(m, torch.nn.Conv2d)).in_channels
@@ -373,6 +388,9 @@ class EventYOLOTrainer(DetectionTrainer):
         return self.val_dataset if mode == "val" else self.train_dataset
 
     def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode="train"):
+        """
+        Creates custom PyTorch DataLoader instances optimized for event-data seek patterns.
+        """
         dataset = self.build_dataset(dataset_path, mode=mode, batch=batch_size)
         
         sampler = None
@@ -388,11 +406,14 @@ class EventYOLOTrainer(DetectionTrainer):
             collate_fn=event_collate,
             pin_memory=False, 
             prefetch_factor=2 if self.args.workers > 0 else None,
-            persistent_workers=False, 
+            persistent_workers=True if self.args.workers > 0 else False, 
             drop_last=(mode == "train")
         )
 
     def preprocess_batch(self, batch):
+        """
+        Preprocesses training batch on the GPU, clearing CPU worker bottlenecks.
+        """
         if not hasattr(self, '_cached_device'):
             self._cached_device = next(self.model.parameters()).device
         device = self._cached_device
@@ -400,7 +421,7 @@ class EventYOLOTrainer(DetectionTrainer):
         model_dtype = next(self.model.parameters()).dtype
         batch["img"] = batch["img"].to(device, non_blocking=True).to(model_dtype)
         
-        # FIX 2B: Shift data cleaning routines to GPU to completely clear CPU worker bottlenecks
+        # Standardize invalid values globally on the GPU
         batch["img"] = torch.nan_to_num(batch["img"], nan=0.0, posinf=1.0, neginf=-1.0)
         
         for k in ["batch_idx", "cls", "bboxes"]:
@@ -409,9 +430,9 @@ class EventYOLOTrainer(DetectionTrainer):
         return batch
 
 
-# ---------------------------------------------------------------------------
-# MAIN
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Execution Block
+# ===========================================================================
 
 if __name__ == "__main__":    
     print("Sweeping data directories for legacy cache signatures...")
@@ -442,12 +463,14 @@ if __name__ == "__main__":
     GLOBAL_TARGET_EPOCHS = 30 
     NATIVE_DELTA_T       = 33333 
 
+    # Initialize pipeline with model variant and custom channels
     pipeline = YOLOBenchmarkPipeline(
         model_variant=MODEL_VARIANT,
         input_channels=CHANNELS
     )
     pipeline.model.args['pretrained'] = False
     
+    # Verify that input layer surgery has correctly initialized the custom input channels
     first_conv = next(m for m in pipeline.model.model.modules() if isinstance(m, torch.nn.Conv2d))
     if first_conv.in_channels != CHANNELS:
         raise RuntimeError(f"Input layer surgery verification failed.")
@@ -458,6 +481,7 @@ if __name__ == "__main__":
             detect_module = m
             break
 
+    # Adapt the YOLO Detect head to output predictions for the custom number of classes
     if detect_module is not None:
         print(f"\n[Surgical Fix] Found Detect head with nc={detect_module.nc}. Morphing layers to nc={NUM_CLASSES}...")
         detect_module.nc = NUM_CLASSES
@@ -475,7 +499,7 @@ if __name__ == "__main__":
         val_datasets   = []
         added_val_files = set() 
 
-        # FIX 3: Fixed loop references to guarantee alignment of files 1-5 without cloning/repeating datasets
+        # Build and align dataset objects for the raw files and their annotations
         for r_file, b_file in zip(RAW_FILES, BBOX_FILES):
             if not r_file.exists() or not b_file.exists():
                 print(f"Skipping missing sequence target pairs: {r_file.name}")
@@ -488,7 +512,7 @@ if __name__ == "__main__":
                 num_bins=CHANNELS,
                 delta_t=NATIVE_DELTA_T,
                 mode="train",
-            )
+              )
             train_datasets.append(train_ds)
 
             if r_file not in added_val_files:
@@ -515,6 +539,7 @@ if __name__ == "__main__":
 
     temp_yaml_path = None
     try:
+        # Create temporary YOLO configuration file
         with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as f:
             anchor = str(pathlib.Path(f.name).parent)
             yaml.dump({
@@ -534,7 +559,7 @@ if __name__ == "__main__":
         
         if checkpoint.exists():
             selected_model = str(checkpoint)
-            is_resuming    = False
+            is_resuming    = True
             print(f"Checkpoint found — resuming natively from {checkpoint}.")
         else:
             selected_model = MODEL_VARIANT
@@ -547,7 +572,7 @@ if __name__ == "__main__":
             batch        = 10,  
             imgsz        = 1280,   
             rect         = False,  
-            workers      = 4,  # Safe to crank up to 4 now that memory spikes are eradicated
+            workers      = 4,  
             device       = target_device,
             project      = str(PROJECT_DIR),  
             name         = "Run",
@@ -563,9 +588,14 @@ if __name__ == "__main__":
             hsv_h        = 0.0,   
             hsv_s        = 0.0,   
             hsv_v        = 0.0,   
-            optimizer    = 'AdamW',  
-            lr0          = 2.5e-3,     
-            weight_decay = 0.0005,
+            
+            # Optimizer and Scheduler Hyperparameters
+            optimizer    = 'AdamW',     # Adaptive weight decay optimizer
+            lr0          = 2.5e-3,      # Base peak learning rate
+            lrf          = 0.01,        # Final LR factor (cosine annealing target)
+            cos_lr       = True,        # Enable cosine learning rate scheduler
+            warmup_epochs= 3.0,         # Warmup duration to stabilize early steps
+            weight_decay = 0.0005,      # L2 penalty parameter
         )
 
         trainer = EventYOLOTrainer(
@@ -575,12 +605,11 @@ if __name__ == "__main__":
             overrides     = training_args,
         )
         
-        # FIX 4: Explicitly force configurations directly into trainer parameters right before execution 
-        # to ensure the Ultralytics engine doesn't overwrite your custom hyperparameter arguments.
+        # Overwrite internal arguments directly to ensure custom settings are preserved
         for key, val in training_args.items():
             setattr(trainer.args, key, val)
         
-        print("Starting customized training pass...")
+        print("Starting training...")
         trainer.train()
     finally:
         if temp_yaml_path and os.path.exists(temp_yaml_path):

@@ -13,11 +13,11 @@ import cv2
 from ultralytics import YOLO
 from metavision_core.event_io import EventsIterator
 
-HEADLESS = False  # Set to True if you want to skip cv2.imshow completely for maximum speed
+HEADLESS = False  # Set to True to skip cv2.imshow completely for maximum training pipeline test speeds
 
 
 class EventDataLoader:
-    def __init__(self, input_path="", delta_t=30000):
+    def __init__(self, input_path="", delta_t=33333):
         if input_path != "" and not os.path.exists(input_path):
             raise FileNotFoundError(f"Event file not found: '{input_path}'.")
 
@@ -36,76 +36,73 @@ class EventDataLoader:
         return next(self._iter_instance)
 
 
-class NumPyRepresentationGenerator:
-    def __init__(self, height, width):
+class PyTorchGPUVoxelGenerator:
+    """
+    HPC Optimized: Voxel grid accumulation computed entirely via parallel GPU hardware kernels.
+    """
+    def __init__(self, height, width, device):
         self.height = height
         self.width = width
+        self.device = device
         self.frame_pixels = int(height * width)
+        self.grid_size = None
 
-    def to_voxel_grid(self, events, num_bins=5):
-        voxel_grid = np.zeros((num_bins, self.height, self.width), dtype=np.float32)
+    def to_voxel_grid_gpu(self, events, num_bins=5):
+        if self.grid_size is None:
+            self.grid_size = num_bins * self.height * self.width
+
+        # Initialize the output grid directly in GPU VRAM
+        voxel_grid = torch.zeros((num_bins, self.height, self.width), dtype=torch.float32, device=self.device)
         if len(events) == 0:
-            return voxel_grid, 0, 0
+            return voxel_grid, 0.0
 
-        io_start = time.perf_counter()
-        t_raw = events['t']
-        t_start = t_raw.min()
-        t_end   = t_raw.max()
+        voxel_start = time.perf_counter()
+
+        # 1. Stream light raw event vectors to GPU instantly
+        x = torch.from_numpy(events['x'].astype(np.int64)).to(self.device, non_blocking=True)
+        y = torch.from_numpy(events['y'].astype(np.int64)).to(self.device, non_blocking=True)
+        p = torch.from_numpy(events['p'].astype(np.float32)).to(self.device, non_blocking=True)
+        t_raw = torch.from_numpy(events['t'].astype(np.float32)).to(self.device, non_blocking=True)
+
+        t_start = t_raw[0]
+        t_end = t_raw[-1]
 
         if t_end == t_start:
-            return voxel_grid, 0, 0
+            return voxel_grid, (time.perf_counter() - voxel_start) * 1000
 
-        t_relative = (t_raw - t_start).astype(np.float32)
-        duration   = float(t_end - t_start)
-
-        x = events['x'].astype(np.int32)
-        y = events['y'].astype(np.int32)
-        p_weights = (2.0 * events['p'].astype(np.float32) - 1.0)
-
-        t_norm = (t_relative / duration) * (num_bins - 1)
-        bin_idx       = np.floor(t_norm).astype(np.int32)
-        weights_right = (t_norm - bin_idx).astype(np.float32)
-        weights_left  = (1.0 - weights_right).astype(np.float32)
+        # 2. Vectorized temporal interpolations
+        t_norm = ((t_raw - t_start) / (t_end - t_start)) * (num_bins - 1)
+        bin_idx = torch.floor(t_norm).long()
+        
+        weights_right = t_norm - bin_idx.float()
+        weights_left = 1.0 - weights_right
+        p_weights = 2.0 * p - 1.0
 
         spatial_offsets = y * self.width + x
-        flat_grid = voxel_grid.ravel()
+
+        # 3. Parallel Hardware Index Accumulation
+        flat_grid = voxel_grid.view(-1)
 
         flat_indices_left = bin_idx * self.frame_pixels + spatial_offsets
-        flat_grid += np.bincount(
-            flat_indices_left,
-            weights=p_weights * weights_left,
-            minlength=voxel_grid.size
-        ).astype(np.float32)
+        flat_grid.put_(flat_indices_left, p_weights * weights_left, accumulate=True)
 
-        flat_indices_right = (
-            np.clip(bin_idx + 1, 0, num_bins - 1) * self.frame_pixels + spatial_offsets
-        )
-        flat_grid += np.bincount(
-            flat_indices_right,
-            weights=p_weights * weights_right,
-            minlength=voxel_grid.size
-        ).astype(np.float32)
+        flat_indices_right = torch.clamp(bin_idx + 1, max=num_bins - 1) * self.frame_pixels + spatial_offsets
+        flat_grid.put_(flat_indices_right, p_weights * weights_right, accumulate=True)
 
-        compute_latency_ms = (time.perf_counter() - io_start) * 1000
-        return voxel_grid, compute_latency_ms, len(events)
+        voxel_latency_ms = (time.perf_counter() - voxel_start) * 1000
+        return voxel_grid, voxel_latency_ms
 
 
 class YOLOBenchmarkPipeline:
-    def __init__(self, model_variant='yolov8n.yaml', input_channels=5, device=None):
+    def __init__(self, model_variant='yolo11s.yaml', input_channels=5, device=None):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu') if device is None else torch.device(device)
         print(f"Target Device: {self.device}")
 
         if self.device.type != 'cpu':
             self._device_index = self.device.index if self.device.index is not None else torch.cuda.current_device()
-            try:
-                print(f"Bound to: {torch.cuda.get_device_name(self._device_index)}")
-            except Exception:
-                print("Bound to hardware accelerator.")
+            print(f"Bound to: {torch.cuda.get_device_name(self._device_index)}")
         else:
             self._device_index = None
-
-        hpc_backend = "ROCm/HIP (AMD)" if (hasattr(torch.version, 'hip') and torch.version.hip) else "CUDA (NVIDIA)"
-        print(f"PyTorch backend: {hpc_backend}")
 
         self.model = YOLO(model_variant)
         root_module = self.model.model
@@ -130,7 +127,16 @@ class YOLOBenchmarkPipeline:
 
         self._recursive_setattr(root_module, target_layer_name, new_conv)
         self.model.to(self.device)
-        print(f"Layer '{target_layer_name}' adapted to {input_channels} channels.")
+        
+        # OPTIMIZATION 1 & 2: Fuse layers and convert to Half-Precision (FP16)
+        if self.device.type != 'cpu':
+            self.model.fuse() 
+            self.model.model.half()
+            
+        print(f"Layer '{target_layer_name}' adapted to {input_channels} channels. FP16 Inference enabled.")
+        
+        # OPTIMIZATION 4: Pre-allocate padded tensor cache
+        self.padded_cache = None
 
     def _find_first_conv2d(self, root_module, model_variant):
         for name, module in root_module.named_modules():
@@ -146,26 +152,26 @@ class YOLOBenchmarkPipeline:
 
     def synchronize_device(self):
         if self.device.type != 'cpu':
-            try:
-                torch.cuda.synchronize(self._device_index)
-            except Exception:
-                pass
+            torch.cuda.synchronize(self._device_index)
 
-    def prepare_tensor(self, numpy_representation, pad_h=None, pad_w=None):
-        c, h, w = numpy_representation.shape
-        target_h = pad_h if pad_h is not None else h
-        target_w = pad_w if pad_w is not None else w
-
-        if h != target_h or w != target_w:
-            padded = np.zeros((c, target_h, target_w), dtype=np.float32)
-            padded[:, :h, :w] = numpy_representation
-            numpy_representation = padded
-
-        tensor = torch.from_numpy(numpy_representation).to(self.device, non_blocking=True)
-        return tensor.unsqueeze(0)
+    def pad_tensor_gpu(self, voxel_grid, pad_h, pad_w):
+        """ Pads stride-32 directly on the GPU using a cached tensor to save memory allocation overhead """
+        c, h, w = voxel_grid.shape
+        if h == pad_h and w == pad_w:
+            return voxel_grid.unsqueeze(0)
+            
+        # Re-use memory cache instead of creating torch.zeros every frame
+        if self.padded_cache is None or self.padded_cache.shape != (c, pad_h, pad_w):
+            self.padded_cache = torch.zeros((c, pad_h, pad_w), dtype=torch.float32, device=self.device)
+            
+        self.padded_cache[:, :h, :w] = voxel_grid
+        return self.padded_cache.unsqueeze(0)
 
     def execute_inference(self, tensor_input):
-        with torch.no_grad():
+        # OPTIMIZATION 3: inference_mode is strictly faster than no_grad
+        with torch.inference_mode():
+            if self.device.type != 'cpu':
+                tensor_input = tensor_input.half()
             return self.model.model(tensor_input)
 
     def decode_and_annotate(self, raw_predictions, voxel_grid_native, conf_thres=0.25, iou_thres=0.45):
@@ -179,14 +185,19 @@ class YOLOBenchmarkPipeline:
         while isinstance(pred_tensor, (tuple, list)):
             pred_tensor = pred_tensor[0]
 
+        # FIX: Clone the read-only inference tensor to make a writable copy for NMS
+        pred_tensor = pred_tensor.clone()
+
         detections = non_max_suppression(pred_tensor, conf_thres=conf_thres, iou_thres=iou_thres)[0]
 
+        # Convert back to standard visualization coordinates efficiently
         c, h, w = voxel_grid_native.shape
-        magnitude = np.abs(voxel_grid_native).sum(axis=0)
+        magnitude = torch.abs(voxel_grid_native).sum(dim=0)
         max_val = magnitude.max()
         if max_val > 0:
-            magnitude = (magnitude / max_val * 255.0)
-        annotated_frame = cv2.cvtColor(magnitude.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            magnitude = magnitude * (255.0 / max_val)
+        
+        annotated_frame = cv2.cvtColor(magnitude.byte().cpu().numpy(), cv2.COLOR_GRAY2BGR)
 
         if detections is not None and len(detections) > 0:
             boxes = detections[:, :4].int().cpu().numpy()
@@ -206,27 +217,22 @@ class YOLOBenchmarkPipeline:
         return annotated_frame
 
 
-# STAGE 1: Background worker function to read event data streams and generate grids
-def event_producer_worker(stream, generator, num_bins, input_queue, stop_event):
+# Background worker to stream disk chunks asynchronously
+def raw_io_producer_worker(stream, io_queue, stop_event):
     try:
         for event_slice in stream:
             if stop_event.is_set():
                 break
-            
             io_start = time.perf_counter()
-            # Generate the voxel grid representation on the background CPU thread
-            voxel_grid, numpy_ms, num_events = generator.to_voxel_grid(event_slice, num_bins=num_bins)
-            io_latency_ms = (time.perf_counter() - io_start) * 1000 - numpy_ms
-            
-            # Send all data + its partial profiling telemetry down the pipe
-            input_queue.put((voxel_grid, num_events, io_latency_ms, numpy_ms), block=True)
+            events_cp = np.copy(event_slice)
+            io_latency_ms = (time.perf_counter() - io_start) * 1000
+            io_queue.put((events_cp, io_latency_ms), block=True)
     except StopIteration:
         pass
     finally:
-        input_queue.put(None)  # EOF Sentinel
+        io_queue.put(None)
 
 
-# STAGE 3: Background worker function to write videos and update UI frames
 def visualization_consumer_worker(output_queue, video_path, width, height, stop_event):
     video_writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*'mp4v'), 30.0, (width, height))
     
@@ -240,12 +246,9 @@ def visualization_consumer_worker(output_queue, video_path, width, height, stop_
             item = output_queue.get(block=True)
             if item is None:
                 break
-            
             annotated_frame = item
-            
             if video_writer.isOpened():
                 video_writer.write(annotated_frame)
-                
             if not HEADLESS:
                 cv2.imshow(window_name, annotated_frame)
                 if cv2.waitKey(1) & 0xFF == ord('q'):
@@ -258,17 +261,18 @@ def visualization_consumer_worker(output_queue, video_path, width, height, stop_
 
 
 if __name__ == "__main__":
-    DATASET_PATH = "data.raw"
+    DATASET_PATH = "data_1.raw"
     DELTA_T = 30000
     NUM_TEMPORAL_BINS = 5
 
     stream = EventDataLoader(input_path=DATASET_PATH, delta_t=DELTA_T)
-    generator = NumPyRepresentationGenerator(stream.height, stream.width)
-
+    
     PAD_HEIGHT = ((stream.height + 31) // 32) * 32
     PAD_WIDTH  = ((stream.width  + 31) // 32) * 32
 
-    detector = YOLOBenchmarkPipeline(model_variant='yolov8n.yaml', input_channels=NUM_TEMPORAL_BINS)
+    # Assuming you are testing your trained weights here:
+    detector = YOLOBenchmarkPipeline(model_variant='yolo11s.pt', input_channels=NUM_TEMPORAL_BINS)
+    generator = PyTorchGPUVoxelGenerator(stream.height, stream.width, detector.device)
 
     if detector.device.type != 'cpu':
         print("Warming up accelerator...")
@@ -278,44 +282,37 @@ if __name__ == "__main__":
         detector.synchronize_device()
         print("Warm-up complete.\n")
 
-    # Double Thread Infrastructure
-    input_queue = queue.Queue(maxsize=32)
+    io_queue = queue.Queue(maxsize=32)
     output_queue = queue.Queue(maxsize=32)
     stop_event = threading.Event()
     
-    # Fire up Stage 1 (Producer)
-    producer_thread = threading.Thread(
-        target=event_producer_worker,
-        args=(stream, generator, NUM_TEMPORAL_BINS, input_queue, stop_event),
-        daemon=True
-    )
+    producer_thread = threading.Thread(target=raw_io_producer_worker, args=(stream, io_queue, stop_event), daemon=True)
     producer_thread.start()
 
-    # Fire up Stage 3 (Consumer)
-    consumer_thread = threading.Thread(
-        target=visualization_consumer_worker,
-        args=(output_queue, "yolo_event_output.mp4", stream.width, stream.height, stop_event),
-        daemon=True
-    )
+    consumer_thread = threading.Thread(target=visualization_consumer_worker, args=(output_queue, "yolo_event_output.mp4", stream.width, stream.height, stop_event), daemon=True)
     consumer_thread.start()
 
     frame_idx = 0
 
     try:
         while not stop_event.is_set():
-            # STAGE 2: Main loop operates purely on GPU uploads and Model Calls
-            queue_data = input_queue.get(block=True)
+            queue_data = io_queue.get(block=True)
             if queue_data is None:
                 break
                 
-            voxel_grid, num_events, io_ms, numpy_ms = queue_data
+            event_slice, io_ms = queue_data
+            if len(event_slice) == 0:
+                continue
 
-            # Device Transfer Tracking
-            tensor_start = time.perf_counter()
-            input_tensor = detector.prepare_tensor(voxel_grid, pad_h=PAD_HEIGHT, pad_w=PAD_WIDTH)
-            tensor_ms = (time.perf_counter() - tensor_start) * 1000
+            # Core GPU Voxel Processing Stage
+            voxel_grid, voxel_gpu_ms = generator.to_voxel_grid_gpu(event_slice, num_bins=NUM_TEMPORAL_BINS)
 
-            # Forward Inference pass tracking
+            # Stride Padding on GPU
+            pad_start = time.perf_counter()
+            input_tensor = detector.pad_tensor_gpu(voxel_grid, PAD_HEIGHT, PAD_WIDTH)
+            pad_gpu_ms = (time.perf_counter() - pad_start) * 1000
+
+            # YOLO Forward Pass
             inference_start = time.perf_counter()
             predictions = detector.execute_inference(input_tensor)
             detector.synchronize_device()
@@ -323,25 +320,22 @@ if __name__ == "__main__":
 
             # Decode Bounding Boxes
             annotated_frame = detector.decode_and_annotate(predictions, voxel_grid)
-
-            # Ship frame out to Stage 3 background queue instantly
             output_queue.put(annotated_frame)
 
-            # Log clean output with complete diagnostics restored!
             if frame_idx % 10 == 0:
-                pure_compute = tensor_ms + yolo_ms
-                wall_clock = io_ms + numpy_ms + pure_compute
+                pure_compute = voxel_gpu_ms + pad_gpu_ms + yolo_ms
+                wall_clock = io_ms + pure_compute
                 
                 c_fps = 1000.0 / pure_compute if pure_compute > 0 else 0.0
                 s_fps = 1000.0 / wall_clock if wall_clock > 0 else 0.0
                 
                 print(
                     f"[Frame {frame_idx:04d}] "
-                    f"Events: {num_events:6d} | "
+                    f"Events: {len(event_slice):6d} | "
                     f"I/O: {io_ms:5.2f}ms | "
-                    f"NumPy: {numpy_ms:5.2f}ms | "
-                    f"Transfer: {tensor_ms:5.2f}ms | "
-                    f"YOLO: {yolo_ms:5.2f}ms || "
+                    f"Voxel-GPU: {voxel_gpu_ms:5.2f}ms | "
+                    f"Pad-GPU: {pad_gpu_ms:5.2f}ms | "
+                    f"YOLO: {yolo_ms:6.2f}ms || "
                     f"Compute: {c_fps:5.1f} FPS | "
                     f"System: {s_fps:5.1f} FPS"
                 )
@@ -352,7 +346,7 @@ if __name__ == "__main__":
         print("\nPipeline interrupted by user.")
     finally:
         stop_event.set()
-        output_queue.put(None)  # Signal consumer thread to shut down video cleanly
+        output_queue.put(None)
         producer_thread.join(timeout=1.0)
         consumer_thread.join(timeout=1.0)
-        print("Pipeline shut down safely. Video saved to 'yolo_event_output_t.mp4'.")
+        print("Pipeline shut down safely.")
