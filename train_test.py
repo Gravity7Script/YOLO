@@ -15,17 +15,18 @@ from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.nn.autobackend import AutoBackend
 import ultralytics.utils.checks
 
-# Suppress GUI display errors in headless environments
+# Suppress GUI display errors in headless HPC / Container environments
 os.environ["MPLBACKEND"]      = "Agg"
 os.environ["DISPLAY"]         = ""
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 # Import custom event data loading and voxel generation components from pipeline
-from pipeline import EventDataLoader, PyTorchGPUVoxelGenerator, YOLOBenchmarkPipeline
+from benchmark_pipeline import EventDataLoader, PyTorchGPUVoxelGenerator, YOLOBenchmarkPipeline
 
-# Define directories for input raw events and ground-truth label files
-RAW_DATA_DIR   = Path("/usr/src/app/data/raw_data")
-LABEL_DATA_DIR = Path("/usr/src/app/data/label_data")
+# Dynamic Base Directory Detection (Compatible with both Docker/Local and HPC job paths)
+BASE_DIR       = Path(__file__).resolve().parent
+RAW_DATA_DIR   = BASE_DIR / "data" / "raw_data"
+LABEL_DATA_DIR = BASE_DIR / "data" / "label_data"
 
 
 # ===========================================================================
@@ -35,7 +36,7 @@ LABEL_DATA_DIR = Path("/usr/src/app/data/label_data")
 class EventTrainingDataset(Dataset):
     """
     Direct File I/O Dataset for Event Voxel Streams.
-    Bypasses memory mapping and RAM bloat to prevent OOM errors in container environments.
+    Bypasses memory mapping and RAM bloat to prevent OOM errors in container/HPC environments.
     """
     def __init__(self, raw_path, bbox_npy_path, device,
                  num_bins=3, delta_t=33333, mode="train", 
@@ -105,8 +106,14 @@ class EventTrainingDataset(Dataset):
             not os.path.exists(self.map_path)
         )
         if cache_missing:
-            print(f"Cache [{config_hash}] not found — building...")
-            self._build_cache(self.raw_path, delta_t, total_annotated_frames)
+            # Synchronize multi-GPU HPC processes so only Rank 0 builds cache
+            is_rank_zero = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+            if is_rank_zero:
+                print(f"Cache [{config_hash}] not found — building...")
+                self._build_cache(self.raw_path, delta_t, total_annotated_frames)
+            
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier()  # Wait for rank 0 to finish cache creation
 
         saved_shape          = tuple(int(x) for x in np.load(self.shape_path))
         self._saved_shape    = saved_shape
@@ -183,7 +190,7 @@ class EventTrainingDataset(Dataset):
         absolute_idx       = self.indices[idx]
         original_frame_idx = int(self.frame_index_map[absolute_idx])
 
-        # Read specific frame from cache using binary offsets to prevent memory footprint growth
+        # Read specific frame from cache using binary offsets
         offset = absolute_idx * self.bytes_per_frame
         with open(self.cache_path, 'rb') as f:
             f.seek(offset)
@@ -191,8 +198,6 @@ class EventTrainingDataset(Dataset):
             
         voxel_np = np.frombuffer(raw_bytes, dtype=np.float32).reshape(self.num_bins, self.pad_h, self.pad_w)
         img_tensor = torch.from_numpy(voxel_np.copy())
-        
-        # Cleanup of NaNs/Infs is delegated to the GPU to avoid slowing down CPU dataloader workers
         
         frame_bboxes = self.annotation_index.get(original_frame_idx, np.zeros((0, 9)))
         
@@ -307,9 +312,6 @@ class EventYOLOTrainer(DetectionTrainer):
         self.add_callback("on_train_batch_end", self.check_loss_sanity)
 
     def check_loss_sanity(self, trainer):
-        """
-        Monitors loss metrics and terminates training if NaN or Inf values are detected.
-        """
         if hasattr(trainer, 'loss_items') and trainer.loss_items is not None:
             loss_vals = [float(x) for x in trainer.loss_items]
             if any(np.isnan(x) or np.isinf(x) for x in loss_vals):
@@ -317,9 +319,6 @@ class EventYOLOTrainer(DetectionTrainer):
                 sys.exit(1)
 
     def get_model(self, cfg=None, weights=None, verbose=True):
-        """
-        Retrieves the underlying model, optionally restoring state from checkpoint weights.
-        """
         model = self.pipeline.model.model
         if weights and isinstance(weights, str) and Path(weights).exists():
             print(f"\n[Trainer] Restoring checkpoint from {weights}...")
@@ -342,16 +341,12 @@ class EventYOLOTrainer(DetectionTrainer):
         model_ref = self.model 
 
         def patched_val_preprocess(batch):
-            """
-            Preprocesses validation batches on GPU and handles NaN/Inf values.
-            """
             if not hasattr(validator, '_cached_device'):
                 validator._cached_device = next(model_ref.parameters()).device
             device = validator._cached_device
             model_dtype = next(model_ref.parameters()).dtype
             
             batch["img"] = batch["img"].to(device, non_blocking=True).to(model_dtype)
-            # Standardize invalid values globally on the GPU
             batch["img"] = torch.nan_to_num(batch["img"], nan=0.0, posinf=1.0, neginf=-1.0)
             
             for k in ["batch_idx", "cls", "bboxes"]:
@@ -363,9 +358,6 @@ class EventYOLOTrainer(DetectionTrainer):
         return validator
 
     def final_eval(self):
-        """
-        Executes final evaluation while overriding the warmup step to support the custom input channels.
-        """
         print("\nIntercepting AutoBackend.warmup to force custom channel dummy tensor...")
         original_warmup = AutoBackend.warmup
         runtime_channels = next(m for m in self.pipeline.model.model.modules() if isinstance(m, torch.nn.Conv2d)).in_channels
@@ -388,9 +380,6 @@ class EventYOLOTrainer(DetectionTrainer):
         return self.val_dataset if mode == "val" else self.train_dataset
 
     def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode="train"):
-        """
-        Creates custom PyTorch DataLoader instances optimized for event-data seek patterns.
-        """
         dataset = self.build_dataset(dataset_path, mode=mode, batch=batch_size)
         
         sampler = None
@@ -411,17 +400,12 @@ class EventYOLOTrainer(DetectionTrainer):
         )
 
     def preprocess_batch(self, batch):
-        """
-        Preprocesses training batch on the GPU, clearing CPU worker bottlenecks.
-        """
         if not hasattr(self, '_cached_device'):
             self._cached_device = next(self.model.parameters()).device
         device = self._cached_device
 
         model_dtype = next(self.model.parameters()).dtype
         batch["img"] = batch["img"].to(device, non_blocking=True).to(model_dtype)
-        
-        # Standardize invalid values globally on the GPU
         batch["img"] = torch.nan_to_num(batch["img"], nan=0.0, posinf=1.0, neginf=-1.0)
         
         for k in ["batch_idx", "cls", "bboxes"]:
@@ -434,15 +418,7 @@ class EventYOLOTrainer(DetectionTrainer):
 # Execution Block
 # ===========================================================================
 
-if __name__ == "__main__":    
-    print("Sweeping data directories for legacy cache signatures...")
-    if RAW_DATA_DIR.exists():
-        for p in RAW_DATA_DIR.glob("*.voxel_cache_*"):
-            try:
-                p.unlink()
-            except Exception:
-                pass
-        
+if __name__ == "__main__":
     RAW_FILES  = [
         RAW_DATA_DIR   / "data_1.raw",
         RAW_DATA_DIR   / "data_2.raw",
@@ -460,8 +436,34 @@ if __name__ == "__main__":
     NUM_CLASSES          = 3   
     CHANNELS             = 3   
     MODEL_VARIANT        = "yolo11s.pt"  
-    GLOBAL_TARGET_EPOCHS = 30 
+    GLOBAL_TARGET_EPOCHS = 100 
     NATIVE_DELTA_T       = 33333 
+
+    # GPU Guardrail Check
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "🚨 CRITICAL ERROR: No GPU detected! CPU fallback is disabled to prevent "
+        )
+
+    # Filter out integrated GPUs (e.g. Ryzen CPU graphics) to isolate discrete GPUs
+    real_gpus = []
+    for i in range(torch.cuda.device_count()):
+        dev_name = torch.cuda.get_device_name(i).lower()
+        if "ryzen" not in dev_name and "processor" not in dev_name:
+            real_gpus.append(i)
+
+    is_ddp = torch.distributed.is_available() and torch.distributed.is_initialized()
+
+    if len(real_gpus) > 1 or is_ddp:
+        # HPC Multi-GPU Mode
+        target_device = real_gpus if len(real_gpus) > 1 else 0
+        gpu_count     = len(real_gpus) if len(real_gpus) > 1 else 1
+        print(f"HPC Multi-GPU Environment Detected! Dynamic scaling across GPUs: {target_device}")
+    else:
+        # Single Discrete GPU Mode (e.g. Local RX 9070 XT)
+        target_device = 0
+        gpu_count     = 1
+        print(f"Single GPU Environment Detected: {torch.cuda.get_device_name(0)}")
 
     # Initialize pipeline with model variant and custom channels
     pipeline = YOLOBenchmarkPipeline(
@@ -552,10 +554,8 @@ if __name__ == "__main__":
             }, f)
             temp_yaml_path = f.name
 
-        target_device = 'cpu' if pipeline.device.type == 'cpu' else (pipeline.device.index if pipeline.device.index is not None else 0)
-
-        PROJECT_DIR = Path("/usr/src/app/runs/detect/Event_YOLO")
-        checkpoint  = PROJECT_DIR / "Run/weights/last.pt"
+        PROJECT_DIR = BASE_DIR / "runs" / "detect" / "Event_YOLO"
+        checkpoint  = PROJECT_DIR / "Run" / "weights" / "last.pt"
         
         if checkpoint.exists():
             selected_model = str(checkpoint)
@@ -569,17 +569,18 @@ if __name__ == "__main__":
             model        = selected_model,
             data         = temp_yaml_path,
             epochs       = GLOBAL_TARGET_EPOCHS,
-            batch        = 10,  
+            # Scales total batch size and dataloader threads automatically for multi-GPU
+            batch        = 10 * gpu_count,  
             imgsz        = 1280,   
             rect         = False,  
-            workers      = 4,  
+            workers      = 4 * gpu_count,  
             device       = target_device,
-            project      = str(PROJECT_DIR),  
+            project      = str(PROJECT_DIR),
             name         = "Run",
             plots        = False,
             resume       = is_resuming,             
             pretrained   = False,
-            amp          = False,
+            amp          = True,
             save         = True,
             exist_ok     = True,
             patience     = 15,    
@@ -591,7 +592,7 @@ if __name__ == "__main__":
             
             # Optimizer and Scheduler Hyperparameters
             optimizer    = 'AdamW',     # Adaptive weight decay optimizer
-            lr0          = 2.5e-3,      # Base peak learning rate
+            lr0          = 0.0005,      # Base peak learning rate
             lrf          = 0.01,        # Final LR factor (cosine annealing target)
             cos_lr       = True,        # Enable cosine learning rate scheduler
             warmup_epochs= 3.0,         # Warmup duration to stabilize early steps
