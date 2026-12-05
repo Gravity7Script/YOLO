@@ -1,0 +1,26 @@
+# --- Project Specific Libraries & Dependencies ---
+openeb/
+
+# --- Heavy Datasets & Event Streams ---
+*.raw
+*.hdf5
+data/
+
+# --- Artifacts & Saved Outputs ---
+runs/
+*.pt
+yolov8n.pt
+*.yaml
+
+# --- Python Environment & Cache ---
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# --- IDE & OS System Files ---
+.vscode/
+.idea/
+.DS_Store

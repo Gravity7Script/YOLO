@@ -1,0 +1,10 @@
+podman run -it --rm \
+        --device=/dev/kfd --device=/dev/dri \
+        --ipc=host \
+        -v (pwd):/usr/src/app \
+        -w /usr/src/app \
+        docker.io/rocm/pytorch:latest
+
+pip install ultralytics
+
+
